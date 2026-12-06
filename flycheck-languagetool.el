@@ -300,19 +300,19 @@ CALLBACK is passed from Flycheck."
   (let ((err (plist-get status :error)))
     (cond
      ((not (buffer-live-p source-buffer))
-      (kill-buffer)
+      (flycheck-languagetool--release-response)
       (funcall callback 'interrupted nil))
      (err
       (unwind-protect
           (with-current-buffer source-buffer
             (funcall callback 'errored (error-message-string err)))
-        (kill-buffer)))
+        (flycheck-languagetool--release-response)))
      (t
       (set-buffer-multibyte t)
       (goto-char url-http-end-of-headers)
       (let ((results (car (flycheck-parse-json
                            (buffer-substring (point) (point-max))))))
-        (kill-buffer)
+        (flycheck-languagetool--release-response)
         (with-current-buffer source-buffer
           (condition-case err
               (funcall
@@ -325,6 +325,22 @@ CALLBACK is passed from Flycheck."
                  (flycheck-languagetool--check-all results))))
             (error
              (funcall callback 'errored (error-message-string err))))))))))
+
+(defun flycheck-languagetool--release-response ()
+  "Kill the current response buffer once the running sentinel returns.
+Killing it deletes its connection, and that runs the sentinels of other
+connections that have closed.  Done inside a sentinel, responses that
+end together would nest until `max-lisp-eval-depth' is exceeded."
+  (run-at-time 0 nil #'flycheck-languagetool--kill-response (current-buffer)))
+
+(defun flycheck-languagetool--kill-response (buffer)
+  "Kill response BUFFER if it is still live.
+Detach its connection's sentinel first: deleting the connection would
+run it again and report the same response twice."
+  (when (buffer-live-p buffer)
+    (when-let* ((process (get-buffer-process buffer)))
+      (set-process-sentinel process #'ignore))
+    (kill-buffer buffer)))
 
 (defun flycheck-languagetool--server-sentinel (process event)
   "Let the next check restart the server if PROCESS dies after starting.

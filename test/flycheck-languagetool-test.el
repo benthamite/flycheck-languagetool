@@ -275,7 +275,9 @@ out-of-bounds matches."
                (lambda (status &optional message)
                  (cl-incf call-count)
                  (setq callback-status status
-                       callback-message message)))))
+                       callback-message message))))
+            (sleep-for 0.05)
+            (should-not (buffer-live-p response-buf)))
         (when (buffer-live-p source-buf)
           (kill-buffer source-buf))
         (when (buffer-live-p response-buf)
@@ -283,8 +285,49 @@ out-of-bounds matches."
     (should (= 1 call-count))
     (should (eq 'errored callback-status))
     (should (string-match-p "connection broken by remote peer"
-                            callback-message))
-    (should-not (buffer-live-p response-buf))))
+                            callback-message))))
+
+(defun flt-test--refusing-port ()
+  "Return a local port that refuses connections."
+  (let ((server (make-network-process :name "flt-port" :server t :noquery t
+                                      :host "127.0.0.1" :service t)))
+    (prog1 (process-contact server :service)
+      (delete-process server))))
+
+(ert-deftest flt-test-read-results/simultaneous-responses-do-not-nest ()
+  "Responses that end together are handled one after another.
+Each handler used to kill its buffer inside the sentinel, which ran the
+next closed connection's sentinel within it, without bound."
+  (let ((source-buf (generate-new-buffer " *flt-source*"))
+        (port (flt-test--refusing-port))
+        (depth 0) (max-depth 0) (calls 0) processes)
+    (unwind-protect
+        (progn
+          (dotimes (_ 20)
+            (let ((buffer (generate-new-buffer " *flt-response*")))
+              (push (make-network-process
+                     :name "flt-response" :buffer buffer :noquery t
+                     :host "127.0.0.1" :service port :nowait t
+                     :sentinel
+                     (lambda (process _event)
+                       (cl-incf depth)
+                       (setq max-depth (max depth max-depth))
+                       (when (buffer-live-p (process-buffer process))
+                         (with-current-buffer (process-buffer process)
+                           (flycheck-languagetool--read-results
+                            '(:error (error "Connection broken")) source-buf
+                            (lambda (&rest _) (cl-incf calls)))))
+                       (cl-decf depth)))
+                    processes)))
+          ;; Let every connection fail before Emacs runs any sentinel.
+          (call-process "sleep" nil nil nil "0.5")
+          (with-timeout (10 (ert-fail "Responses were not all released"))
+            (while (seq-some (lambda (p) (buffer-live-p (process-buffer p)))
+                             processes)
+              (accept-process-output nil 0.05))))
+      (kill-buffer source-buf))
+    (should (= max-depth 1))
+    (should (= calls 20))))
 
 (ert-deftest flt-test-read-results/successful-parse ()
   "A well-formed response calls callback once with `finished'."
